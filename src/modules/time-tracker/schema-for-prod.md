@@ -37,3 +37,35 @@ create index IF not exists idx_timelog_user_clockin on public.time_t_logs using 
 
 ============================================================
 
+## Additional runtime schema requirements
+
+This file documents the base status and log-table definitions above; it is not
+a complete database migration set. The application also reads or writes the
+objects below, but their complete definitions and constraints are not verified
+in this repository. Use the owning migrations or a database administrator for
+their full DDL rather than inferring it from application queries.
+
+- `public.time_s_schedulemodel` must include `is_flexible BOOLEAN NOT NULL
+  DEFAULT false`. The developer confirmed this column was added. The original
+  migration reference is:
+
+  ```sql
+  ALTER TABLE public.time_s_schedulemodel
+    ADD COLUMN IF NOT EXISTS is_flexible boolean NOT NULL DEFAULT false;
+  ```
+
+- `time_s_schedulemodelday` continues to own the configured weekday start,
+  end, and optional break times. This feature does not change its columns or
+  constraints.
+- `time_m_userhourstarget` stores the employee's schedule assignment and
+  weekly-hours target. Flexible models use the employee's target.
+- `time_t_logs` is also queried for `overtime_hours` and `submission_id`, which
+  are not included in the base DDL above.
+- `time_t_timesheetsubmissions` stores weekly submission totals and schedule
+  snapshots. Workflow setup and transactions are owned by the `wfk_*` schema.
+- `time_s_status` is queried for the optional `tag` field used to identify
+  edit-reason options; that field is not included in the base DDL above.
+
+No database was read or changed while updating this reference. The listed
+runtime dependencies are not a substitute for complete, verified DDL.
+

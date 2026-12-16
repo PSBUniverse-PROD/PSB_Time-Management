@@ -341,12 +341,14 @@ export function scheduleDayOnDate(day, dateStr) {
  * Hours for one clocked-out log, using the employee's schedule model.
  *
  * Business Rule:
- * - The schedule row used is the one for the clock-in date's weekday.
- * - Regular hours start at the scheduled clock-in. Time worked before it is
+ * - Fixed models use the schedule row for the clock-in date's weekday.
+ *   Regular hours start at the scheduled clock-in; time worked before it is
  *   overtime (see below), not regular time.
- * - Lateness: 0–10 min has grace; 11–30 min counts from the actual punch;
- *   31–59 min counts from 30 minutes after scheduled start. This pattern
- *   repeats each hour (e.g. 8:20 → from 8:20, 8:31 → from 8:30, 9:31 → from 9:30).
+ * - Fixed-model lateness: up to 10 minutes counts from scheduled start;
+ *   11–30 min counts from the actual punch; 31–59 min counts from 30 minutes
+ *   after scheduled start. This pattern repeats each hour.
+ * - Flexible models use actual elapsed time, round down to completed
+ *   half-hours, and have no scheduled break deduction or overtime.
  * - Break: only the part of the scheduled break the employee was clocked in
  *   for comes off, so where the break is matters, not just its length
  *   (e.g. break 2–3: 1:00–5:00 → 3 hrs, 8:00–1:00 → 5 hrs; a full day loses
@@ -367,14 +369,17 @@ export function scheduleDayOnDate(day, dateStr) {
  *
  * @param {{clockInDate:string, clockInTime:string, clockOutDate:string, clockOutTime:string}} log
  *   dates "YYYY-MM-DD", times "HH:MM" or "HH:MM:SS"
- * @param {Record<number, {startTime:string, breakStart:string, breakEnd:string, endTime:string}>} rulesByDay
- *   keyed by ISO weekday (1 = Monday)
+ * @param {{isFlexible?:boolean, rulesByDay?:Record<number, {startTime:string, breakStart:string, breakEnd:string, endTime:string}>}} schedule
+ *   `rulesByDay` is keyed by ISO weekday (1 = Monday).
  * @returns {{grossHours:number, totalHours:number, overtimeHours:number, countedUntilTime:?string}}
  *   grossHours can be negative (clock-out before clock-in) so callers can reject it.
  *   countedUntilTime is the time counting stopped ("HH:MM") when minutes
  *   after it were dropped, otherwise null.
  */
-export function computeLogHours({ clockInDate, clockInTime, clockOutDate, clockOutTime }, rulesByDay) {
+export function computeLogHours(
+  { clockInDate, clockInTime, clockOutDate, clockOutTime },
+  { isFlexible = false, rulesByDay = {} } = {},
+) {
   const toMin = (value) => {
     const [h = 0, m = 0, s = 0] = String(value || "").split(":").map(Number);
     return h * 60 + m + s / 60;
@@ -399,6 +404,15 @@ export function computeLogHours({ clockInDate, clockInTime, clockOutDate, clockO
     return { grossHours: round2(grossMin / 60), totalHours: 0, overtimeHours: 0, countedUntilTime: null };
   }
 
+  if (isFlexible) {
+    return {
+      grossHours: round2(grossMin / 60),
+      totalHours: round2(roundWorkMinutes(grossMin) / 60),
+      overtimeHours: 0,
+      countedUntilTime: null,
+    };
+  }
+
   const rule = rulesByDay?.[isoWeekday(clockInDate)];
   if (!rule || validateScheduleDay(rule)) {
     return {
@@ -420,10 +434,13 @@ export function computeLogHours({ clockInDate, clockInTime, clockOutDate, clockO
 
   // Up to 30 minutes late, count from the actual punch; from 31 minutes,
   // apply a 30-minute deduction for each partial hour beyond that threshold.
-  const lateDeduction = lateDeductionMinutes(inMin - shift.start);
-  const countedInMin = lateDeduction === 0
-    ? Math.max(inMin, shift.start)
-    : shift.start + lateDeduction;
+  const lateMinutes = Math.floor(inMin - shift.start);
+  const lateDeduction = lateDeductionMinutes(lateMinutes);
+  const countedInMin = lateMinutes > 0 && lateMinutes <= LATE_GRACE_MINUTES
+    ? shift.start
+    : lateDeduction === 0
+      ? Math.max(inMin, shift.start)
+      : shift.start + lateDeduction;
 
   // Early clock-in counts as overtime in completed 30-minute blocks only.
   // Only time actually worked before the shift counts, so a session that ends

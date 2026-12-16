@@ -413,7 +413,7 @@ function useLogsPage(initialData, permissions) {
   const refreshHoursTarget = useCallback(async () => {
     try {
       const data = await loadCurrentUserHoursTarget();
-      if (data.status === "load-error") return false;
+      if (data.status !== "ok") return false;
       setWeeklyHoursTarget(Number(data.weeklyHoursTarget) || 40);
       setHasHoursTarget(Boolean(data.hasHoursTarget));
       setSchedule(data.schedule ?? null);
@@ -454,6 +454,7 @@ function useLogsPage(initialData, permissions) {
     }
     let cancelled = false;
     setWeekLoading(true);
+    setWeekLogs([]);
     loadTimeTrackerData(toDateStr(weekRange.start), toDateStr(weekRange.end))
       .then((data) => {
         if (cancelled) return;
@@ -463,11 +464,25 @@ function useLogsPage(initialData, permissions) {
           window.location.reload();
           return;
         }
+        if (data.status === "load-error") {
+          setWeekLogs([]);
+          toastError("Unable to load this week's time logs. Please try again.", "Time Logs");
+          return;
+        }
+        if (data.status === "no-access") {
+          setWeekLogs([]);
+          setClockedIn(false);
+          setOpenLogId(null);
+          setLastClockIn(null);
+          return;
+        }
         setWeekLogs(data.logs || []);
       })
       .catch(() => {
-        if (!cancelled)
+        if (!cancelled) {
+          setWeekLogs([]);
           toastError("Unable to load this week's time logs.", "Time Logs");
+        }
       })
       .finally(() => {
         if (!cancelled) setWeekLoading(false);
@@ -552,6 +567,14 @@ function useLogsPage(initialData, permissions) {
       }
       if (data.status === "load-error") {
         toastError("Unable to refresh your time logs.", "Time Logs");
+        return;
+      }
+      if (data.status === "no-access") {
+        setWeekLogs([]);
+        setClockedIn(false);
+        setOpenLogId(null);
+        setLastClockIn(null);
+        toastError("You no longer have Time Tracker employee access.", "Time Logs");
         return;
       }
 
@@ -1284,11 +1307,39 @@ function SummaryCard({ icon, iconClass, label, sub, value, valueClass }) {
 // seasonDate: "YYYY-MM-DD" (the week's Monday). Model times are CST; on a
 // daylight-time week they're shown 1 hour later, as they read on the Dallas clock.
 function WorkScheduleCard({ schedule, weeklyHoursTarget, seasonDate }) {
-  if (!schedule || !schedule.days?.length) {
+  if (!schedule) {
     return (
       <div className="tt-summary-schedule-card is-empty">
         <p className="tt-summary-schedule-empty">
           No work schedule assigned yet. Contact your admin.
+        </p>
+      </div>
+    );
+  }
+
+  if (!schedule.days?.length) {
+    if (!schedule.isFlexible) {
+      return (
+        <div className="tt-summary-schedule-card is-empty">
+          <p className="tt-summary-schedule-empty">
+            No work schedule assigned yet. Contact your admin.
+          </p>
+        </div>
+      );
+    }
+
+    return (
+      <div className="tt-summary-schedule-card">
+        <div className="tt-summary-schedule-head">
+          <span className="tt-summary-schedule-name" title={schedule.modelName || undefined}>
+            {schedule.modelCode || schedule.modelName || "Work Schedule"} · Flexible
+          </span>
+          <span className="tt-summary-schedule-hours">
+            {weeklyHoursTarget.toFixed(2)} hrs/week · individual target
+          </span>
+        </div>
+        <p className="tt-summary-schedule-empty">
+          No optional schedule days configured. Hours use actual Clock In and Clock Out times.
         </p>
       </div>
     );
@@ -1306,7 +1357,7 @@ function WorkScheduleCard({ schedule, weeklyHoursTarget, seasonDate }) {
     <div className="tt-summary-schedule-card">
       <div className="tt-summary-schedule-head">
         <span className="tt-summary-schedule-name" title={schedule.modelName || undefined}>
-          {schedule.modelCode || schedule.modelName || "Work Schedule"}
+          {schedule.modelCode || schedule.modelName || "Work Schedule"} · {schedule.isFlexible ? "Flexible" : "Fixed"}
         </span>
         <span className="tt-summary-schedule-hours" title={`${seasonTitle} – Dallas time for this week`}>
           {weeklyHoursTarget.toFixed(2)} hrs/week · {seasonLabel}
@@ -1760,6 +1811,7 @@ function EmployeeHoursSection() {
   const [models, setModels] = useState([]);
   const [loading, setLoading] = useState(true);
   const [savingUserId, setSavingUserId] = useState(null);
+  const [weeklyTargetDrafts, setWeeklyTargetDrafts] = useState({});
 
   const fetchAll = useCallback(
     () => Promise.all([loadEmployeeHoursTargets(), loadScheduleModels()]),
@@ -1799,14 +1851,69 @@ function EmployeeHoursSection() {
   const handleAssign = useCallback(
     async (row, nextModelId) => {
       if (!nextModelId || Number(nextModelId) === row.model_id) return;
+      const nextModel = models.find((model) => model.model_id === Number(nextModelId));
+      let flexibleWeeklyHoursTarget;
+      if (nextModel?.is_flexible) {
+        const draft = weeklyTargetDrafts[row.user_id];
+        const value = draft ?? (row.weekly_hours_target == null ? "" : String(row.weekly_hours_target));
+        flexibleWeeklyHoursTarget = Number(value);
+        if (!String(value).trim() || !Number.isFinite(flexibleWeeklyHoursTarget) || flexibleWeeklyHoursTarget <= 0) {
+          toastWarning("Enter this employee's positive weekly-hours target before assigning the Flexible model.", "Setup");
+          return;
+        }
+      }
+
       setSavingUserId(row.user_id);
       try {
-        const result = await setUserScheduleModel(row.user_id, Number(nextModelId));
+        const result = await setUserScheduleModel(row.user_id, Number(nextModelId), flexibleWeeklyHoursTarget);
         if (result.success) {
           toastSuccess(`Updated ${row.name}'s schedule.`, "Setup");
+          setWeeklyTargetDrafts((prev) => {
+            const next = { ...prev };
+            delete next[row.user_id];
+            return next;
+          });
           reload();
         } else {
           toastError(result.error || "Failed to update.", "Setup");
+        }
+      } finally {
+        setSavingUserId(null);
+      }
+    },
+    [models, weeklyTargetDrafts, reload],
+  );
+
+  const handleSaveWeeklyTarget = useCallback(
+    async (row, value) => {
+      if (!row.model_id) return;
+      const weeklyHoursTarget = Number(value);
+      if (!String(value).trim() || !Number.isFinite(weeklyHoursTarget) || weeklyHoursTarget <= 0) {
+        toastWarning("Enter a positive weekly-hours target.", "Setup");
+        return;
+      }
+      if (weeklyHoursTarget === Number(row.weekly_hours_target)) {
+        setWeeklyTargetDrafts((prev) => {
+          const next = { ...prev };
+          delete next[row.user_id];
+          return next;
+        });
+        return;
+      }
+
+      setSavingUserId(row.user_id);
+      try {
+        const result = await setUserScheduleModel(row.user_id, row.model_id, weeklyHoursTarget);
+        if (result.success) {
+          toastSuccess(`Saved ${row.name}'s weekly target.`, "Setup");
+          setWeeklyTargetDrafts((prev) => {
+            const next = { ...prev };
+            delete next[row.user_id];
+            return next;
+          });
+          reload();
+        } else {
+          toastError(result.error || "Failed to save the weekly target.", "Setup");
         }
       } finally {
         setSavingUserId(null);
@@ -1816,13 +1923,15 @@ function EmployeeHoursSection() {
   );
 
   const columns = useMemo(() => {
-    // Only active models with at least one working day can be picked.
+    // Fixed models need working days; Flexible models may omit them.
     // A user already on an inactive model still sees it, marked, so the
     // dropdown never shows the wrong value.
-    const pickable = models.filter((m) => m.is_active && m.days.length > 0);
+    const pickable = models.filter((m) => m.is_active && (m.is_flexible || m.days.length > 0));
     const pickableOptions = pickable.map((m) => ({
       value: m.model_id,
-      label: `${m.model_code} · ${formatHours(m.weekly_hours)}`,
+      label: m.is_flexible
+        ? `${m.model_code} · Flexible · target per employee`
+        : `${m.model_code} · Fixed · ${formatHours(m.weekly_hours)}`,
     }));
 
     return [
@@ -1835,7 +1944,10 @@ function EmployeeHoursSection() {
           const current = models.find((m) => m.model_id === row.model_id);
           const showCurrentSeparately = current && !pickable.includes(current);
           const options = showCurrentSeparately
-            ? [{ value: current.model_id, label: `${current.model_code} (inactive)` }, ...pickableOptions]
+            ? [{
+                value: current.model_id,
+                label: `${current.model_code} · ${current.is_flexible ? "Flexible" : "Fixed"} (inactive)`,
+              }, ...pickableOptions]
             : pickableOptions;
 
           return (
@@ -1855,15 +1967,44 @@ function EmployeeHoursSection() {
       {
         key: "weekly_hours_target",
         label: "Weekly Hours",
-        minWidth: 140,
-        render: (row) => (
-          <span className={row.weekly_hours_target == null ? "tt-setup-muted" : ""}>
-            {formatHours(row.weekly_hours_target)}
-          </span>
-        ),
+        minWidth: 170,
+        render: (row) => {
+          const currentModel = models.find((model) => model.model_id === row.model_id);
+          const isIndividualTarget = !row.model_id || currentModel?.is_flexible;
+          if (!isIndividualTarget) {
+            return (
+              <span className={row.weekly_hours_target == null ? "tt-setup-muted" : ""}>
+                {formatHours(row.weekly_hours_target)}
+              </span>
+            );
+          }
+
+          const value = weeklyTargetDrafts[row.user_id]
+            ?? (row.weekly_hours_target == null ? "" : String(row.weekly_hours_target));
+          return (
+            <input
+              type="number"
+              className="tt-modal-input"
+              style={{ width: 110 }}
+              min="0.01"
+              step="0.01"
+              value={value}
+              placeholder="Target hrs"
+              aria-label={`Weekly-hours target for ${row.name}`}
+              disabled={savingUserId === row.user_id}
+              onChange={(event) => {
+                const nextValue = event.target.value;
+                setWeeklyTargetDrafts((prev) => ({ ...prev, [row.user_id]: nextValue }));
+              }}
+              onBlur={(event) => {
+                if (row.model_id) handleSaveWeeklyTarget(row, event.currentTarget.value);
+              }}
+            />
+          );
+        },
       },
     ];
-  }, [models, savingUserId, handleAssign]);
+  }, [models, savingUserId, weeklyTargetDrafts, handleAssign, handleSaveWeeklyTarget]);
 
   return (
     <>
@@ -1872,8 +2013,9 @@ function EmployeeHoursSection() {
       </div>
 
       <p className="tt-setup-hint">
-        Pick a schedule model for each employee. Their weekly hours come from the model.
-        Employees can&apos;t clock in until they have a model.
+        Pick a model for each employee. Fixed weekly hours come from the model; Flexible
+        employees have an individual weekly-hours target that you enter here. Enter that target
+        before assigning a Flexible model. Employees can&apos;t clock in until they have a model.
       </p>
       <TableZ
         data={rows}
@@ -1939,6 +2081,7 @@ function suggestScheduleModelName({ startTime, breakStart, breakEnd, endTime }) 
 function ScheduleModelModal({ model, onClose, onSave }) {
   // Code and order are automatic (saveScheduleModel); only the name is typed.
   const [modelName, setModelName] = useState(model?.model_name || "");
+  const [isFlexible, setIsFlexible] = useState(Boolean(model?.is_flexible));
   const [days, setDays] = useState(() => buildEditorDays(model?.days));
   // Quick setup: one row of times applied to the picked days (Mon–Fri by default).
   const [quickDays, setQuickDays] = useState(() => new Set([1, 2, 3, 4, 5]));
@@ -2043,7 +2186,7 @@ function ScheduleModelModal({ model, onClose, onSave }) {
       toastWarning("Enter a name.", "Schedule Model");
       return;
     }
-    if (!workingDays.length) {
+    if (!workingDays.length && !isFlexible) {
       toastWarning("Pick at least one working day.", "Schedule Model");
       return;
     }
@@ -2057,6 +2200,7 @@ function ScheduleModelModal({ model, onClose, onSave }) {
       await onSave({
         modelId: model?.model_id || null,
         modelName,
+        isFlexible,
         days: workingDays.map(({ dayOfWeek, startTime, breakStart, breakEnd, endTime }) => ({
           dayOfWeek,
           startTime,
@@ -2103,15 +2247,25 @@ function ScheduleModelModal({ model, onClose, onSave }) {
             <Input value={model.model_code} disabled />
           </label>
         )}
+        <label className="tt-schedule-day-toggle">
+          <input
+            type="checkbox"
+            checked={isFlexible}
+            onChange={(event) => setIsFlexible(event.target.checked)}
+          />
+          <span>Flexible schedule</span>
+        </label>
       </div>
 
       {/* Editing a model changes the schedule of everyone on it. */}
       {model?.employee_count > 0 && (
         <p className="tt-setup-hint" role="note" style={{ color: "#b45309", fontWeight: 600 }}>
           {model.employee_count} employee{model.employee_count === 1 ? " uses" : "s use"} this model.
-          Saving changes their working days and weekly hours target, and their hours from their next clock-out.
-          Hours already saved stay as they are, but past weeks will show the new weekly target, and
-          correcting an old time entry recalculates it with the new schedule.
+          {isFlexible
+            ? " These optional schedule details do not change their clock calculations or individual weekly targets."
+            : " Saving changes their working days, weekly target, and future Fixed clock calculations."}
+          {" "}Hours already saved stay as they are, but correcting an old time entry recalculates it with the current model.
+          Changing the Flexible setting changes the calculation rules for everyone assigned to this model.
         </p>
       )}
 
@@ -2218,7 +2372,7 @@ function ScheduleModelModal({ model, onClose, onSave }) {
           </tbody>
           <tfoot>
             <tr>
-              <td colSpan={5}>Weekly total</td>
+              <td colSpan={5}>{isFlexible ? "Optional schedule total" : "Weekly total"}</td>
               <td className="tt-schedule-hours-col">{weeklyHours.toFixed(2)}</td>
             </tr>
           </tfoot>
@@ -2228,17 +2382,21 @@ function ScheduleModelModal({ model, onClose, onSave }) {
       <p className="tt-setup-hint tt-schedule-note">
         Enter times in Dallas standard time (CST). From March to November (daylight time, CDT) every
         time moves 1 hour later on the Dallas clock automatically (e.g. 8:00 → 9:00), and moves back
-        when daylight time ends. Clock-in has a 10-minute grace period. Lateness of 11–30 minutes
-        counts from the actual punch; 31–59 minutes counts from 30 minutes after the scheduled start,
-        repeating each hour. Only the part of the break you were clocked in for is deducted
-        (e.g. break 2–3: 1:00–5:00 counts 3 hr,
-        8:00–1:00 counts 5 hr; leave both break times empty for no break). Work after Clock
-        Out counts as overtime in completed 30-minute blocks. Clocking in early also counts as
-        overtime in completed 30-minute blocks counted back from Clock In (e.g. for 8:00 — 7:30 is
-        0.5 hr, 7:00 is 1 hr; remaining minutes are not counted).
+        when daylight time ends. Fixed models require at least one working day. Clock-ins up to 10
+        minutes late count from the scheduled start; 11–30 minutes count from the actual punch;
+        31–59 minutes count from 30 minutes after the scheduled start, repeating each hour. Only
+        the part of the break you were clocked in for is deducted (e.g. break 2–3: 1:00–5:00
+        counts 3 hr, 8:00–1:00 counts 5 hr; leave both break times empty for no break). For Fixed
+        models, work after Clock Out counts as overtime in completed 30-minute blocks. Clocking in
+        early also counts as overtime in completed 30-minute blocks counted back from Clock In
+        (e.g. for 8:00 — 7:30 is 0.5 hr, 7:00 is 1 hr; remaining minutes are not counted).
         For night shifts, a time earlier than the one before it counts as the next day (e.g. Clock
         In 22:00, Clock Out 07:00). Daily hours are rounded down to completed half-hour
-        increments (e.g. 4 hours 56 minutes counts as 4.5 hours).
+        increments (e.g. 4 hours 56 minutes counts as 4.5 hours). Flexible models use actual
+        Clock In–Clock Out elapsed time, round down to completed half-hours, and do not deduct a
+        scheduled break or count overtime. Clock In, Clock Out, and all schedule/break fields remain
+        available in both modes. Flexible models may omit all schedule days; set each employee's
+        weekly-hours target separately in Employee Hours.
       </p>
     </Modal>
   );
@@ -2323,12 +2481,20 @@ function ScheduleModelsSection() {
       { key: "model_code", label: "Code", minWidth: 170 },
       { key: "model_name", label: "Name", minWidth: 200 },
       {
+        key: "is_flexible",
+        label: "Mode",
+        minWidth: 110,
+        render: (row) => row.is_flexible ? "Flexible" : "Fixed",
+      },
+      {
         key: "days",
         label: "Working Days",
         minWidth: 160,
         render: (row) =>
           row.days.length ? (
             summarizeScheduleDays(row.days.map((d) => d.dayOfWeek))
+          ) : row.is_flexible ? (
+            <span className="tt-setup-muted">Not configured (optional)</span>
           ) : (
             <span className="tt-schedule-error">Not set up</span>
           ),
@@ -2338,7 +2504,7 @@ function ScheduleModelsSection() {
         label: "Weekly Hours",
         minWidth: 120,
         align: "center",
-        render: (row) => Number(row.weekly_hours).toFixed(2),
+        render: (row) => row.is_flexible ? "Per employee" : Number(row.weekly_hours).toFixed(2),
       },
       { key: "employee_count", label: "Employees", minWidth: 100, align: "center" },
       {
@@ -3557,6 +3723,24 @@ function LoadErrorScreen({ onRetry }) {
   );
 }
 
+function NoAccessScreen({ onRetry }) {
+  return (
+    <div className="tt-load-error">
+      <div className="tt-load-error-card">
+        <FontAwesomeIcon icon={faClock} className="tt-load-error-icon" />
+        <h2 className="tt-load-error-title">Time Tracker access required</h2>
+        <p className="tt-load-error-text">
+          Your account doesn&apos;t have Employee, Admin, or Timesheet Approver access.
+          Contact your admin if you think this is a mistake.
+        </p>
+        <button type="button" className="tt-load-error-btn" onClick={onRetry}>
+          Check access again
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ═══════════════════════════════════════════════════════════════
 // MANAGE TIME FOR… (admin acting for an employee)
 // ═══════════════════════════════════════════════════════════════
@@ -3978,9 +4162,8 @@ export default function TimeTrackerView({ initialData }) {
   const [roles, setRoles] = useState(initialData?.roles || []);
   const [orgRoles, setOrgRoles] = useState(initialData?.orgRoles || []);
 
-  // "ok" shows the Time Tracker, "load-error" shows the retry screen.
-  // The server sends "load-error" when the roles/hours-target read fails, and
-  // "no-session" never reaches here because the page redirects to login.
+  // The server sends "load-error" when required access, target, schedule, or
+  // log data cannot be loaded. "no-session" redirects before this component.
   const [loadStatus, setLoadStatus] = useState(
     initialData?.status === "load-error" ? "load-error" : "ok",
   );
@@ -4047,6 +4230,11 @@ export default function TimeTrackerView({ initialData }) {
       }
       setRoles(data.roles || []);
       setOrgRoles(data.orgRoles || []);
+      const nextPermissions = getTimeTrackerPermissions(data.roles || [], data.orgRoles || []);
+      if (!nextPermissions.canViewLogsTab && !nextPermissions.canViewApprovalsTab) {
+        setLoadStatus("no-access");
+        return;
+      }
       // Unlock Clock In at the same time as the tabs, not a moment later.
       await refreshHoursTarget();
       setLoadStatus("ok");
@@ -4081,6 +4269,10 @@ export default function TimeTrackerView({ initialData }) {
         if (cancelled || data.status === "load-error") return;
         setRoles(data.roles || []);
         setOrgRoles(data.orgRoles || []);
+        const nextPermissions = getTimeTrackerPermissions(data.roles || [], data.orgRoles || []);
+        if (!nextPermissions.canViewLogsTab && !nextPermissions.canViewApprovalsTab) {
+          setLoadStatus("no-access");
+        }
       })
       .catch(() => {});
     return () => {
@@ -4151,6 +4343,12 @@ export default function TimeTrackerView({ initialData }) {
   // here without breaking the Rules of Hooks.
   if (loadStatus === "load-error") {
     return <LoadErrorScreen onRetry={reloadAccess} />;
+  }
+  if (
+    loadStatus === "no-access" ||
+    (!permissions.canViewLogsTab && !permissions.canViewApprovalsTab)
+  ) {
+    return <NoAccessScreen onRetry={reloadAccess} />;
   }
 
   return (
