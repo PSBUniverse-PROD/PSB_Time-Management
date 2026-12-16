@@ -57,12 +57,16 @@ their full DDL rather than inferring it from application queries.
 - `time_s_schedulemodelday` continues to own the configured weekday start,
   end, and optional break times. This feature does not change its columns or
   constraints.
-- `time_m_userhourstarget` stores the employee's schedule assignment and
-  weekly-hours target. Flexible models use the employee's target.
+- `time_m_userhourstarget` stores the employee's schedule assignment and the
+  legacy weekly-hours value used by Fixed schedules. Flexible models do not use
+  that value as an expectation, clock-in gate, or calculation input; the
+  existing numeric column is retained for compatibility.
 - `time_t_logs` is also queried for `overtime_hours` and `submission_id`, which
   are not included in the base DDL above.
 - `time_t_timesheetsubmissions` stores weekly submission totals and schedule
-  snapshots. Workflow setup and transactions are owned by the `wfk_*` schema.
+  snapshots. Flexible snapshots are marked in `schedule_snapshot` and display
+  no expected weekly hours; the legacy numeric target field is retained for
+  compatibility. Workflow setup and transactions are owned by the `wfk_*` schema.
 - `time_s_status` is queried for the optional `tag` field used to identify
   edit-reason options; that field is not included in the base DDL above.
 

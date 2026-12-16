@@ -368,9 +368,9 @@ function buildWeekRows(weekRange, weekLogs) {
 
 function useLogsPage(initialData, permissions) {
   const [weeklyHoursTarget, setWeeklyHoursTarget] = useState(
-    Number(initialData?.weeklyHoursTarget) || 40,
+    initialData?.weeklyHoursTarget == null ? null : Number(initialData.weeklyHoursTarget),
   );
-  const [hasHoursTarget, setHasHoursTarget] = useState(Boolean(initialData?.hasHoursTarget));
+  const [canClockIn, setCanClockIn] = useState(Boolean(initialData?.canClockIn));
   const [schedule, setSchedule] = useState(initialData?.schedule ?? null);
   const navItems = useMemo(() => buildNavItems(permissions), [permissions]);
   const [currentTime, setCurrentTime] = useState(new Date());
@@ -414,8 +414,8 @@ function useLogsPage(initialData, permissions) {
     try {
       const data = await loadCurrentUserHoursTarget();
       if (data.status !== "ok") return false;
-      setWeeklyHoursTarget(Number(data.weeklyHoursTarget) || 40);
-      setHasHoursTarget(Boolean(data.hasHoursTarget));
+      setWeeklyHoursTarget(data.weeklyHoursTarget == null ? null : Number(data.weeklyHoursTarget));
+      setCanClockIn(Boolean(data.canClockIn));
       setSchedule(data.schedule ?? null);
       return true;
     } catch {
@@ -582,8 +582,8 @@ function useLogsPage(initialData, permissions) {
       setClockedIn(Boolean(data.clockedIn));
       setOpenLogId(data.openLogId ?? null);
       setLastClockIn(data.lastClockIn ? new Date(data.lastClockIn) : null);
-      setWeeklyHoursTarget(Number(data.weeklyHoursTarget) || 40);
-      setHasHoursTarget(Boolean(data.hasHoursTarget));
+      setWeeklyHoursTarget(data.weeklyHoursTarget == null ? null : Number(data.weeklyHoursTarget));
+      setCanClockIn(Boolean(data.canClockIn));
       setSchedule(data.schedule ?? null);
 
       setSubmissionStatus(status);
@@ -639,9 +639,11 @@ function useLogsPage(initialData, permissions) {
   // Clock in/clock out against the database via server actions.
   const handleClockToggle = useCallback(async () => {
     if (toggling) return;
-    if (!clockedIn && !hasHoursTarget) {
+    if (!clockedIn && !canClockIn) {
       toastWarning(
-        "Your weekly hours target hasn't been set up yet. Contact your admin.",
+        schedule
+          ? "Your Fixed schedule hours haven't been set up yet. Contact your admin."
+          : "Your schedule model hasn't been assigned yet. Contact your admin.",
         "Clock In Unavailable",
       );
       return;
@@ -695,7 +697,7 @@ function useLogsPage(initialData, permissions) {
     } finally {
       setToggling(false);
     }
-  }, [clockedIn, hasHoursTarget, openLogId, toggling]);
+  }, [canClockIn, clockedIn, openLogId, schedule, toggling]);
 
   // Save an edit (or a brand-new manual entry) from EditEntryModal.
   const handleSaveEdit = useCallback(async (formData) => {
@@ -812,7 +814,7 @@ function useLogsPage(initialData, permissions) {
     regularHours,
     overtimeHours,
     weeklyHoursTarget,
-    hasHoursTarget,
+    canClockIn,
     schedule,
     refreshHoursTarget,
     clockedIn,
@@ -901,7 +903,7 @@ function Sidebar({
   navItems,
   onToggle,
   disabled,
-  hasHoursTarget,
+  canClockIn,
   navDots = {},
 }) {
   // The live clock is only rendered after mount. The server and the browser
@@ -964,7 +966,7 @@ function Sidebar({
       <TimeInOutButton
         clockedIn={clockedIn}
         onToggle={onToggle}
-        disabled={disabled || (!clockedIn && !hasHoursTarget)}
+        disabled={disabled || (!clockedIn && !canClockIn)}
       />
 
       {/* Clock Status */}
@@ -974,9 +976,9 @@ function Sidebar({
           label={clockedIn ? "Clocked In" : "Not Clocked In"}
           className="tt-status-badge"
         />
-        {!clockedIn && !hasHoursTarget && (
+        {!clockedIn && !canClockIn && (
           <p className="tt-sidebar-warning">
-            Weekly hours target not set. Contact your admin to enable Clock In.
+            Schedule setup is incomplete. Contact your admin to enable Clock In.
           </p>
         )}
         <p className="tt-timezone-note">All times in {APP_TIMEZONE_LABEL}</p>
@@ -1335,7 +1337,7 @@ function WorkScheduleCard({ schedule, weeklyHoursTarget, seasonDate }) {
             {schedule.modelCode || schedule.modelName || "Work Schedule"} · Flexible
           </span>
           <span className="tt-summary-schedule-hours">
-            {weeklyHoursTarget.toFixed(2)} hrs/week · individual target
+            No weekly target · actual punches
           </span>
         </div>
         <p className="tt-summary-schedule-empty">
@@ -1349,6 +1351,9 @@ function WorkScheduleCard({ schedule, weeklyHoursTarget, seasonDate }) {
   const isDaylightWeek = Boolean(daylightShiftMinutes(seasonDate)) || isDallasDaylightTime(seasonDate);
   const seasonLabel = isDaylightWeek ? "CDT" : "CST";
   const seasonTitle = isDaylightWeek ? "Central Daylight Time" : "Central Standard Time";
+  const expectedHoursLabel = schedule.isFlexible
+    ? "No weekly target · actual punches"
+    : `${Number(weeklyHoursTarget || 0).toFixed(2)} hrs/week · ${seasonLabel}`;
   const groups = groupScheduleDays(seasonDays);
   const workingDayNumbers = schedule.days.map((d) => d.dayOfWeek);
   const restDayNumbers = [1, 2, 3, 4, 5, 6, 7].filter((n) => !workingDayNumbers.includes(n));
@@ -1360,7 +1365,7 @@ function WorkScheduleCard({ schedule, weeklyHoursTarget, seasonDate }) {
           {schedule.modelCode || schedule.modelName || "Work Schedule"} · {schedule.isFlexible ? "Flexible" : "Fixed"}
         </span>
         <span className="tt-summary-schedule-hours" title={`${seasonTitle} – Dallas time for this week`}>
-          {weeklyHoursTarget.toFixed(2)} hrs/week · {seasonLabel}
+          {expectedHoursLabel}
         </span>
       </div>
 
@@ -1452,14 +1457,18 @@ function TimesheetSummary({
           <SummaryCard
             icon={faClock}
             label="Regular Hours"
-            sub={`Scheduled: ${weeklyHoursTarget.toFixed(2)} hrs`}
+            sub={
+              schedule?.isFlexible
+                ? "Actual hours from punches · no weekly target"
+                : `Scheduled: ${Number(weeklyHoursTarget || 0).toFixed(2)} hrs`
+            }
             value={`${regularHours.toFixed(2)} hrs`}
           />
           <SummaryCard
             icon={faBolt}
             iconClass="tt-summary-icon-overtime"
             label="Overtime"
-            sub="Early clock-in, plus 30-min blocks after clock-out"
+            sub={schedule?.isFlexible ? "No overtime in Flexible mode" : "Early clock-in, plus 30-min blocks after clock-out"}
             value={`${overtimeHours.toFixed(2)} hrs`}
             valueClass="tt-summary-value-overtime"
           />
@@ -1811,7 +1820,6 @@ function EmployeeHoursSection() {
   const [models, setModels] = useState([]);
   const [loading, setLoading] = useState(true);
   const [savingUserId, setSavingUserId] = useState(null);
-  const [weeklyTargetDrafts, setWeeklyTargetDrafts] = useState({});
 
   const fetchAll = useCallback(
     () => Promise.all([loadEmployeeHoursTargets(), loadScheduleModels()]),
@@ -1851,69 +1859,14 @@ function EmployeeHoursSection() {
   const handleAssign = useCallback(
     async (row, nextModelId) => {
       if (!nextModelId || Number(nextModelId) === row.model_id) return;
-      const nextModel = models.find((model) => model.model_id === Number(nextModelId));
-      let flexibleWeeklyHoursTarget;
-      if (nextModel?.is_flexible) {
-        const draft = weeklyTargetDrafts[row.user_id];
-        const value = draft ?? (row.weekly_hours_target == null ? "" : String(row.weekly_hours_target));
-        flexibleWeeklyHoursTarget = Number(value);
-        if (!String(value).trim() || !Number.isFinite(flexibleWeeklyHoursTarget) || flexibleWeeklyHoursTarget <= 0) {
-          toastWarning("Enter this employee's positive weekly-hours target before assigning the Flexible model.", "Setup");
-          return;
-        }
-      }
-
       setSavingUserId(row.user_id);
       try {
-        const result = await setUserScheduleModel(row.user_id, Number(nextModelId), flexibleWeeklyHoursTarget);
+        const result = await setUserScheduleModel(row.user_id, Number(nextModelId));
         if (result.success) {
           toastSuccess(`Updated ${row.name}'s schedule.`, "Setup");
-          setWeeklyTargetDrafts((prev) => {
-            const next = { ...prev };
-            delete next[row.user_id];
-            return next;
-          });
           reload();
         } else {
           toastError(result.error || "Failed to update.", "Setup");
-        }
-      } finally {
-        setSavingUserId(null);
-      }
-    },
-    [models, weeklyTargetDrafts, reload],
-  );
-
-  const handleSaveWeeklyTarget = useCallback(
-    async (row, value) => {
-      if (!row.model_id) return;
-      const weeklyHoursTarget = Number(value);
-      if (!String(value).trim() || !Number.isFinite(weeklyHoursTarget) || weeklyHoursTarget <= 0) {
-        toastWarning("Enter a positive weekly-hours target.", "Setup");
-        return;
-      }
-      if (weeklyHoursTarget === Number(row.weekly_hours_target)) {
-        setWeeklyTargetDrafts((prev) => {
-          const next = { ...prev };
-          delete next[row.user_id];
-          return next;
-        });
-        return;
-      }
-
-      setSavingUserId(row.user_id);
-      try {
-        const result = await setUserScheduleModel(row.user_id, row.model_id, weeklyHoursTarget);
-        if (result.success) {
-          toastSuccess(`Saved ${row.name}'s weekly target.`, "Setup");
-          setWeeklyTargetDrafts((prev) => {
-            const next = { ...prev };
-            delete next[row.user_id];
-            return next;
-          });
-          reload();
-        } else {
-          toastError(result.error || "Failed to save the weekly target.", "Setup");
         }
       } finally {
         setSavingUserId(null);
@@ -1930,7 +1883,7 @@ function EmployeeHoursSection() {
     const pickableOptions = pickable.map((m) => ({
       value: m.model_id,
       label: m.is_flexible
-        ? `${m.model_code} · Flexible · target per employee`
+        ? `${m.model_code} · Flexible · actual hours`
         : `${m.model_code} · Fixed · ${formatHours(m.weekly_hours)}`,
     }));
 
@@ -1970,41 +1923,17 @@ function EmployeeHoursSection() {
         minWidth: 170,
         render: (row) => {
           const currentModel = models.find((model) => model.model_id === row.model_id);
-          const isIndividualTarget = !row.model_id || currentModel?.is_flexible;
-          if (!isIndividualTarget) {
-            return (
-              <span className={row.weekly_hours_target == null ? "tt-setup-muted" : ""}>
-                {formatHours(row.weekly_hours_target)}
-              </span>
-            );
+          if (!currentModel) {
+            return <span className="tt-setup-muted">—</span>;
           }
-
-          const value = weeklyTargetDrafts[row.user_id]
-            ?? (row.weekly_hours_target == null ? "" : String(row.weekly_hours_target));
+          if (!currentModel.is_flexible) return <span>{formatHours(row.weekly_hours_target)}</span>;
           return (
-            <input
-              type="number"
-              className="tt-modal-input"
-              style={{ width: 110 }}
-              min="0.01"
-              step="0.01"
-              value={value}
-              placeholder="Target hrs"
-              aria-label={`Weekly-hours target for ${row.name}`}
-              disabled={savingUserId === row.user_id}
-              onChange={(event) => {
-                const nextValue = event.target.value;
-                setWeeklyTargetDrafts((prev) => ({ ...prev, [row.user_id]: nextValue }));
-              }}
-              onBlur={(event) => {
-                if (row.model_id) handleSaveWeeklyTarget(row, event.currentTarget.value);
-              }}
-            />
+            <span className="tt-setup-muted">No expected hours</span>
           );
         },
       },
     ];
-  }, [models, savingUserId, weeklyTargetDrafts, handleAssign, handleSaveWeeklyTarget]);
+  }, [models, savingUserId, handleAssign]);
 
   return (
     <>
@@ -2013,9 +1942,9 @@ function EmployeeHoursSection() {
       </div>
 
       <p className="tt-setup-hint">
-        Pick a model for each employee. Fixed weekly hours come from the model; Flexible
-        employees have an individual weekly-hours target that you enter here. Enter that target
-        before assigning a Flexible model. Employees can&apos;t clock in until they have a model.
+        Pick a model for each employee. Fixed weekly hours come from the model. Flexible
+        employees have no expected weekly hours; their totals come from actual Clock In and Clock Out
+        times. Employees can&apos;t clock in until they have a model.
       </p>
       <TableZ
         data={rows}
@@ -2262,7 +2191,7 @@ function ScheduleModelModal({ model, onClose, onSave }) {
         <p className="tt-setup-hint" role="note" style={{ color: "#b45309", fontWeight: 600 }}>
           {model.employee_count} employee{model.employee_count === 1 ? " uses" : "s use"} this model.
           {isFlexible
-            ? " These optional schedule details do not change their clock calculations or individual weekly targets."
+            ? " These optional schedule details do not change their clock calculations; Flexible employees have no weekly target."
             : " Saving changes their working days, weekly target, and future Fixed clock calculations."}
           {" "}Hours already saved stay as they are, but correcting an old time entry recalculates it with the current model.
           Changing the Flexible setting changes the calculation rules for everyone assigned to this model.
@@ -2395,8 +2324,8 @@ function ScheduleModelModal({ model, onClose, onSave }) {
         increments (e.g. 4 hours 56 minutes counts as 4.5 hours). Flexible models use actual
         Clock In–Clock Out elapsed time, round down to completed half-hours, and do not deduct a
         scheduled break or count overtime. Clock In, Clock Out, and all schedule/break fields remain
-        available in both modes. Flexible models may omit all schedule days; set each employee's
-        weekly-hours target separately in Employee Hours.
+        available in both modes. Flexible models may omit all schedule days and have no expected
+        weekly-hours target; their hours come only from actual Clock In and Clock Out times.
       </p>
     </Modal>
   );
@@ -2504,7 +2433,7 @@ function ScheduleModelsSection() {
         label: "Weekly Hours",
         minWidth: 120,
         align: "center",
-        render: (row) => row.is_flexible ? "Per employee" : Number(row.weekly_hours).toFixed(2),
+        render: (row) => row.is_flexible ? "No target" : Number(row.weekly_hours).toFixed(2),
       },
       { key: "employee_count", label: "Employees", minWidth: 100, align: "center" },
       {
@@ -2913,7 +2842,10 @@ function WeekLogsDetail({ logs, weeklyHoursTarget, remarks, weekStart }) {
       </table>
 
       <div className="tt-approval-detail-summary">
-        <span><strong>Scheduled:</strong> {Number(weeklyHoursTarget || 0).toFixed(2)} hrs</span>
+        <span>
+          <strong>Expected hours:</strong>{" "}
+          {weeklyHoursTarget == null ? "No weekly target" : `${Number(weeklyHoursTarget).toFixed(2)} hrs`}
+        </span>
         <span><strong>Regular:</strong> {regular.toFixed(2)} hrs</span>
         <span><strong>Overtime:</strong> {overtime.toFixed(2)} hrs</span>
         <span><strong>Total:</strong> {total.toFixed(2)} hrs</span>
@@ -2933,7 +2865,7 @@ function WeekLogsDetail({ logs, weeklyHoursTarget, remarks, weekStart }) {
 
 function ApprovalDetailPanel({ row }) {
   const [logs, setLogs] = useState([]);
-  const [weeklyHoursTarget, setWeeklyHoursTarget] = useState(40);
+  const [weeklyHoursTarget, setWeeklyHoursTarget] = useState(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -2942,7 +2874,7 @@ function ApprovalDetailPanel({ row }) {
       .then((data) => {
         if (!cancelled) {
           setLogs(data.logs || []);
-          setWeeklyHoursTarget(Number(data.weeklyHoursTarget) || 40);
+          setWeeklyHoursTarget(data.weeklyHoursTarget == null ? null : Number(data.weeklyHoursTarget));
         }
       })
       .catch(() => {
@@ -3358,12 +3290,16 @@ function TimesheetsPage() {
           const totalHoursRendered = logs.reduce((sum, log) => sum + (Number(log.total_hours) || 0), 0);
           setEmployeeDetails((prev) => ({
             ...prev,
-            [userId]: { logs, weeklyHoursTarget: Number(data.weeklyHoursTarget) || 40, totalHoursRendered },
+            [userId]: {
+              logs,
+              weeklyHoursTarget: data.weeklyHoursTarget == null ? null : Number(data.weeklyHoursTarget),
+              totalHoursRendered,
+            },
           }));
         })
         .catch(() => {
           toastError(`Unable to load ${employee.name}'s logs.`, "Timesheets");
-          setEmployeeDetails((prev) => ({ ...prev, [userId]: { logs: [], weeklyHoursTarget: 0, totalHoursRendered: 0 } }));
+          setEmployeeDetails((prev) => ({ ...prev, [userId]: { logs: [], weeklyHoursTarget: null, totalHoursRendered: 0 } }));
         });
     });
   }, [weekRange, employees, selectedUserIds, employeeDetails, refreshNonce]);
@@ -3833,7 +3769,7 @@ function useManagedEmployeeWeek(employeeId) {
         return;
       }
       setWeekLogs(data.logs || []);
-      setWeeklyHoursTarget(Number(data.weeklyHoursTarget) || 40);
+      setWeeklyHoursTarget(data.weeklyHoursTarget == null ? null : Number(data.weeklyHoursTarget));
       setSchedule(data.schedule ?? null);
       setIsRequestor(Boolean(data.isRequestor));
       setSubmissionStatus(status);
@@ -4196,7 +4132,7 @@ export default function TimeTrackerView({ initialData }) {
     regularHours,
     overtimeHours,
     weeklyHoursTarget,
-    hasHoursTarget,
+    canClockIn,
     schedule,
     refreshHoursTarget,
     clockedIn,
@@ -4363,7 +4299,7 @@ export default function TimeTrackerView({ initialData }) {
         navItems={navItems}
         onToggle={handleClockToggle}
         disabled={toggling}
-        hasHoursTarget={hasHoursTarget}
+        canClockIn={canClockIn}
         navDots={{ approvals: approvalsDots }}
       />
 

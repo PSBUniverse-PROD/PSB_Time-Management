@@ -179,8 +179,8 @@ async function hasTimeTrackerWorkAccess(supabase, userId) {
 const DEFAULT_WEEKLY_HOURS_TARGET = 40;
 
 /**
- * Look up a user's weekly hours target. `hasHoursTarget` is false when no
- * active row exists — used to gate Clock In until an admin sets one up.
+ * Look up the legacy weekly-hours value used by Fixed schedules. Flexible
+ * schedules do not use this value for Clock In eligibility or hour calculations.
  *
  * Business Rule:
  * This used `.maybeSingle()`, which returns an error whenever a user has more
@@ -368,7 +368,7 @@ const EMPTY_DATA = {
   roles: [],
   orgRoles: [],
   weeklyHoursTarget: DEFAULT_WEEKLY_HOURS_TARGET,
-  hasHoursTarget: false,
+  canClockIn: false,
   schedule: null,
   clockedIn: false,
   openLogId: null,
@@ -399,7 +399,7 @@ export async function loadTimeTrackerData(weekStartDate, weekEndDate) {
 
   const supabase = getSupabaseAdmin();
 
-  let roles, orgRoles, weeklyHoursTarget, hasHoursTarget, schedule;
+  let roles, orgRoles, weeklyHoursTarget, canClockIn, schedule;
   try {
     ({ roles, orgRoles } = await loadTimeTrackerRoles(supabase, userId));
   } catch (err) {
@@ -412,8 +412,7 @@ export async function loadTimeTrackerData(weekStartDate, weekEndDate) {
   }
 
   try {
-    ({ weeklyHoursTarget, hasHoursTarget } = await loadHoursTargetInfo(supabase, userId));
-    schedule = await loadUserScheduleModel(supabase, userId);
+    ({ weeklyHoursTarget, canClockIn, schedule } = await loadUserTimeSettings(supabase, userId));
   } catch (err) {
     console.error("loadTimeTrackerData:", userId, err.message);
     return { ...EMPTY_DATA, status: "load-error" };
@@ -447,7 +446,7 @@ export async function loadTimeTrackerData(weekStartDate, weekEndDate) {
       roles,
       orgRoles,
       weeklyHoursTarget,
-      hasHoursTarget,
+      canClockIn,
       schedule,
       status: "load-error",
     };
@@ -458,7 +457,7 @@ export async function loadTimeTrackerData(weekStartDate, weekEndDate) {
     roles,
     orgRoles,
     weeklyHoursTarget,
-    hasHoursTarget,
+    canClockIn,
     schedule,
     clockedIn: Boolean(openLog),
     openLogId: openLog?.log_id ?? null,
@@ -481,8 +480,8 @@ export async function loadCurrentUserHoursTarget() {
   const userId = await getSessionUserId();
   if (!userId) {
     return {
-      weeklyHoursTarget: DEFAULT_WEEKLY_HOURS_TARGET,
-      hasHoursTarget: false,
+      weeklyHoursTarget: null,
+      canClockIn: false,
       schedule: null,
       status: "no-session",
     };
@@ -493,25 +492,20 @@ export async function loadCurrentUserHoursTarget() {
     const { roles, orgRoles } = await loadTimeTrackerRoles(supabase, userId);
     if (!getTimeTrackerPermissions(roles, orgRoles).canViewLogsTab) {
       return {
-        weeklyHoursTarget: DEFAULT_WEEKLY_HOURS_TARGET,
-        hasHoursTarget: false,
+        weeklyHoursTarget: null,
+        canClockIn: false,
         schedule: null,
         status: "no-access",
       };
     }
 
-    // Both come from the same Setup screen, so refetching them together keeps
-    // the Summary card and the Clock In gate in step after an Admin edits them.
-    const [hoursResult, schedule] = await Promise.all([
-      loadHoursTargetInfo(supabase, userId),
-      loadUserScheduleModel(supabase, userId),
-    ]);
-    return { ...hoursResult, schedule, status: "ok" };
+    const settings = await loadUserTimeSettings(supabase, userId);
+    return { ...settings, status: "ok" };
   } catch (err) {
     console.error("loadCurrentUserHoursTarget:", userId, err.message);
     return {
-      weeklyHoursTarget: DEFAULT_WEEKLY_HOURS_TARGET,
-      hasHoursTarget: false,
+      weeklyHoursTarget: null,
+      canClockIn: false,
       schedule: null,
       status: "load-error",
     };
@@ -538,17 +532,21 @@ export async function clockIn() {
     return { success: false, error: "Unable to verify your Time Tracker access. Please try again." };
   }
 
-  // The hours-target read now throws on a real database error rather than
-  // pretending the target is missing, so it needs its own handling here.
-  let hasHoursTarget;
+  let settings;
   try {
-    ({ hasHoursTarget } = await loadHoursTargetInfo(supabase, userId));
+    settings = await loadUserTimeSettings(supabase, userId);
   } catch (err) {
-    console.error("clockIn hours target error:", err.message);
-    return { success: false, error: "Unable to check your hours target. Please try again." };
+    console.error("clockIn schedule setup error:", err.message);
+    return { success: false, error: "Unable to check your schedule setup. Please try again." };
   }
 
-  if (!hasHoursTarget) {
+  if (!settings.schedule) {
+    return {
+      success: false,
+      error: "Your schedule model hasn't been assigned yet. Contact your admin.",
+    };
+  }
+  if (!settings.canClockIn) {
     return {
       success: false,
       error: "Your weekly hours target hasn't been set up yet. Contact your admin.",
@@ -820,10 +818,9 @@ export async function loadManagedEmployeeWeek(targetUserId, weekStartDate, weekE
   const { userId, supabase } = subject;
 
   try {
-    const [{ roles, orgRoles }, hoursInfo, schedule, logsRes] = await Promise.all([
+    const [{ roles, orgRoles }, timeSettings, logsRes] = await Promise.all([
       loadTimeTrackerRoles(supabase, userId),
-      loadHoursTargetInfo(supabase, userId),
-      loadUserScheduleModel(supabase, userId),
+      loadUserTimeSettings(supabase, userId),
       supabase
         .from("time_t_logs")
         .select("*")
@@ -837,8 +834,8 @@ export async function loadManagedEmployeeWeek(targetUserId, weekStartDate, weekE
     return {
       status: "ok",
       logs: logsRes.data || [],
-      weeklyHoursTarget: hoursInfo.weeklyHoursTarget,
-      schedule,
+      weeklyHoursTarget: timeSettings.weeklyHoursTarget,
+      schedule: timeSettings.schedule,
       isRequestor: getTimeTrackerPermissions(roles, orgRoles).isRequestor,
     };
   } catch (err) {
@@ -895,6 +892,21 @@ async function loadUserScheduleModel(supabase, userId) {
     modelName: row.model?.model_name ?? null,
     isFlexible: Boolean(row.model?.is_flexible),
     days,
+  };
+}
+
+async function loadUserTimeSettings(supabase, userId) {
+  const schedule = await loadUserScheduleModel(supabase, userId);
+
+  if (schedule?.isFlexible) {
+    return { weeklyHoursTarget: null, canClockIn: true, schedule };
+  }
+
+  const hoursInfo = await loadHoursTargetInfo(supabase, userId);
+  return {
+    weeklyHoursTarget: hoursInfo.weeklyHoursTarget,
+    canClockIn: Boolean(schedule) && hoursInfo.hasHoursTarget,
+    schedule,
   };
 }
 
@@ -1011,8 +1023,8 @@ async function nextScheduleModelCodeAndOrder(supabase) {
  *
  * Business Rule:
  * The days sent here are the COMPLETE list of configured working days — any
- * weekday not included becomes a rest day. Flexible models may have no days;
- * their employees' individual weekly targets are kept separately.
+ * weekday not included becomes a rest day. Flexible models may have no days
+ * or expected weekly-hours target.
  *
  * Note: Supabase JS has no multi-statement transaction, so everything is
  * validated BEFORE the first write to keep partial saves unlikely.
@@ -1202,8 +1214,7 @@ export async function saveScheduleModel({ modelId, modelName, days, isFlexible =
     }
   }
 
-  // Fixed targets follow the schedule. Flexible targets are set per employee
-  // and must not be overwritten when optional schedule details change.
+  // Only Fixed schedules have expected hours to synchronize to assignments.
   if (!flexible) {
     const weeklyHours = computeScheduledWeeklyHours(cleanDays);
     const { error: syncError } = await supabase
@@ -1338,7 +1349,7 @@ export async function loadEmployeeHoursTargets() {
       .eq("is_active", true),
     supabase
       .from("time_m_userhourstarget")
-      .select("user_id, model_id, weekly_hours_target, updated_at")
+      .select("user_id, model_id, weekly_hours_target, updated_at, model:time_s_schedulemodel(is_flexible)")
       .eq("is_active", true)
       .order("updated_at", { ascending: false, nullsFirst: false }),
   ]);
@@ -1363,7 +1374,10 @@ export async function loadEmployeeHoursTargets() {
         user_id: u.user_id,
         name,
         model_id: target?.model_id ?? null,
-        weekly_hours_target: target ? Number(target.weekly_hours_target) : null,
+        weekly_hours_target:
+          target && !target.model?.is_flexible && target.weekly_hours_target != null
+            ? Number(target.weekly_hours_target)
+            : null,
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -1373,11 +1387,11 @@ export async function loadEmployeeHoursTargets() {
  * Assign a schedule model to an employee.
  *
  * Business Rule:
- * Fixed targets are the model's total scheduled hours. Flexible targets are
- * provided per employee and stored in the same weekly_hours_target column.
- * Creating this row is also what unlocks Clock In for a new employee.
+ * Fixed models store their scheduled weekly hours. Flexible models have no
+ * expected weekly-hours target. Creating this row assigns the model and
+ * enables Clock In.
  */
-export async function setUserScheduleModel(targetUserId, modelId, flexibleWeeklyHoursTarget) {
+export async function setUserScheduleModel(targetUserId, modelId) {
   const auth = await requireTimeTrackerAdmin();
   if (auth.error) return { success: false, error: auth.error };
   const { userId, supabase } = auth;
@@ -1406,20 +1420,12 @@ export async function setUserScheduleModel(targetUserId, modelId, flexibleWeekly
     return { success: false, error: `"${model.model_name}" has no working days yet. Set them up in Schedule Models.` };
   }
 
-  let weeklyHours;
-  if (model.is_flexible) {
-    weeklyHours = Number(flexibleWeeklyHoursTarget);
-    if (!Number.isFinite(weeklyHours) || weeklyHours <= 0) {
-      return { success: false, error: "Enter a positive weekly-hours target for this employee before assigning the Flexible model." };
-    }
-  } else {
-    weeklyHours = computeScheduledWeeklyHours(days);
-  }
+  const weeklyHours = model.is_flexible ? null : computeScheduledWeeklyHours(days);
   const now = new Date().toISOString();
 
   const { data: existingRows, error: lookupError } = await supabase
     .from("time_m_userhourstarget")
-    .select("target_id")
+    .select("target_id, weekly_hours_target")
     .eq("user_id", targetUserId)
     .order("updated_at", { ascending: false, nullsFirst: false })
     .limit(1);
@@ -1430,13 +1436,18 @@ export async function setUserScheduleModel(targetUserId, modelId, flexibleWeekly
   }
 
   const existing = existingRows?.[0];
+  // Keep the legacy numeric column populated for schema compatibility. Flexible
+  // behavior and displays ignore this value; it is not an expected-hours target.
+  const weeklyHoursToStore = model.is_flexible
+    ? Number(existing?.weekly_hours_target) || DEFAULT_WEEKLY_HOURS_TARGET
+    : weeklyHours;
 
   if (existing) {
     const { error } = await supabase
       .from("time_m_userhourstarget")
       .update({
         model_id: model.model_id,
-        weekly_hours_target: weeklyHours,
+        weekly_hours_target: weeklyHoursToStore,
         is_active: true,
         updated_at: now,
         updated_by: userId,
@@ -1453,7 +1464,7 @@ export async function setUserScheduleModel(targetUserId, modelId, flexibleWeekly
   const { error } = await supabase.from("time_m_userhourstarget").insert({
     user_id: targetUserId,
     model_id: model.model_id,
-    weekly_hours_target: weeklyHours,
+    weekly_hours_target: weeklyHoursToStore,
     created_by: userId,
   });
 
@@ -2006,10 +2017,12 @@ export async function loadWeekSubmissionStatus(weekStartDate, targetUserId) {
       LOCKED_SUBMISSION_STATUSES.has(String(statusName || "").toLowerCase()) && submission.schedule_snapshot
         ? submission.schedule_snapshot
         : null,
-    // Pending/Approved: the weekly target saved at submit (frozen). Otherwise
-    // null, and screens show the employee's current target.
+    // Pending/Approved Fixed schedules freeze their expected hours. Flexible
+    // snapshots intentionally expose no expected weekly-hours value.
     frozenWeeklyHoursTarget:
-      LOCKED_SUBMISSION_STATUSES.has(String(statusName || "").toLowerCase()) && submission.weekly_hours_target != null
+      LOCKED_SUBMISSION_STATUSES.has(String(statusName || "").toLowerCase()) &&
+      !submission.schedule_snapshot?.isFlexible &&
+      submission.weekly_hours_target != null
         ? Number(submission.weekly_hours_target)
         : null,
     submittedAt: submission.submitted_at,
@@ -2121,17 +2134,17 @@ export async function submitTimesheet({ weekStartDate, weekEndDate, remarks, tar
     return { success: false, error: `${recalc.error} Nothing was submitted.` };
   }
 
-  // Keep the weekly target (and the model it came from) on the timesheet:
-  // while it's Pending or Approved, the week shows these even if the model changes later.
+  // Keep the model (and a Fixed weekly target, when applicable) on the
+  // timesheet so Pending/Approved weeks retain their submitted setup.
   let snapshotTarget;
   let snapshotModelCode;
   let snapshotSchedule;
   try {
-    const [targetInfo, model] = await Promise.all([
-      loadHoursTargetInfo(supabase, userId),
-      loadUserScheduleModel(supabase, userId),
-    ]);
-    snapshotTarget = targetInfo.weeklyHoursTarget;
+    const settings = await loadUserTimeSettings(supabase, userId);
+    const model = settings.schedule;
+    // Keep the legacy numeric database column populated, but mark Flexible
+    // snapshots so every display treats the stored value as non-semantic.
+    snapshotTarget = model?.isFlexible ? DEFAULT_WEEKLY_HOURS_TARGET : settings.weeklyHoursTarget;
     snapshotModelCode = model?.modelCode ?? null;
     // Same shape as loadUserScheduleModel, so the Summary's Work Schedule card
     // can show a frozen week exactly as it was submitted.
@@ -2736,7 +2749,7 @@ export async function loadSubmissionLogs(submissionId) {
 
   const { data: submission } = await supabase
     .from("time_t_timesheetsubmissions")
-    .select("user_id, week_start_date, weekly_hours_target")
+    .select("user_id, week_start_date, weekly_hours_target, schedule_snapshot")
     .eq("submission_id", submissionId)
     .maybeSingle();
   if (!submission) return { logs: [], weeklyHoursTarget: DEFAULT_WEEKLY_HOURS_TARGET };
@@ -2760,11 +2773,13 @@ export async function loadSubmissionLogs(submissionId) {
       .select("*")
       .eq("submission_id", submissionId)
       .order("clock_in_date", { ascending: true }),
-    loadHoursTargetInfo(supabase, submission.user_id),
+    submission.schedule_snapshot?.isFlexible
+      ? Promise.resolve({ weeklyHoursTarget: null })
+      : loadHoursTargetInfo(supabase, submission.user_id),
   ]);
 
-  // Pending/Approved timesheets show the weekly target saved when submitted.
-  if (submission.weekly_hours_target != null) {
+  // Pending/Approved Fixed timesheets show the weekly target saved when submitted.
+  if (!submission.schedule_snapshot?.isFlexible && submission.weekly_hours_target != null) {
     const { locked } = await isWeekLocked(supabase, submission.user_id, submission.week_start_date);
     if (locked) hoursTargetResult.weeklyHoursTarget = Number(submission.weekly_hours_target);
   }
