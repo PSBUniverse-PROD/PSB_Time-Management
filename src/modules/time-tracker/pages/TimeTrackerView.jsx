@@ -2228,16 +2228,17 @@ function ScheduleModelModal({ model, onClose, onSave }) {
       <p className="tt-setup-hint tt-schedule-note">
         Enter times in Dallas standard time (CST). From March to November (daylight time, CDT) every
         time moves 1 hour later on the Dallas clock automatically (e.g. 8:00 → 9:00), and moves back
-        when daylight time ends. Clock-in has a 10-minute grace period; after that,
-        each hour late costs 0.5 hr for 11–45 min and 1 hr for 46–59 min. Only the part of the
-        break you were clocked in for is deducted (e.g. break 2–3: 1:00–5:00 counts 3 hr,
+        when daylight time ends. Clock-in has a 10-minute grace period. Lateness of 11–30 minutes
+        counts from the actual punch; 31–59 minutes counts from 30 minutes after the scheduled start,
+        repeating each hour. Only the part of the break you were clocked in for is deducted
+        (e.g. break 2–3: 1:00–5:00 counts 3 hr,
         8:00–1:00 counts 5 hr; leave both break times empty for no break). Work after Clock
         Out counts as overtime in 30-minute blocks. Clocking in early also counts as overtime in
         30-minute blocks counted back from Clock In: nothing under 30 min early, then each further
         block counts once you are within 10 min of it (e.g. for 8:00 — 7:30 is 0.5 hr, 7:10 is 1 hr).
         For night shifts, a time earlier than the one before it counts as the next day (e.g. Clock
-        In 22:00, Clock Out 07:00). Daily hours are rounded to the half hour (0–15 min down,
-        16–35 min to :30, 36+ min up).
+        In 22:00, Clock Out 07:00). Daily hours are rounded down to completed half-hour
+        increments (e.g. 4 hours 56 minutes counts as 4.5 hours).
       </p>
     </Modal>
   );

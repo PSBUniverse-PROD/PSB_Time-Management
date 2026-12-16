@@ -126,18 +126,12 @@ export function createAttendanceFormFromRow(row) {
 const MINUTES_PER_DAY = 24 * 60;
 
 /**
- * Round worked minutes to the company's half-hour steps, by the minutes past
- * the last full hour: 0–15 → down to the hour, 16–35 → the half hour,
- * 36–59 → up to the next hour. Seconds are dropped first.
- * e.g. 4h12m → 240, 4h16m → 270, 3h36m → 240.
+ * Round worked minutes down to completed half-hour steps. Seconds are dropped
+ * first. e.g. 4h29m → 240, 4h30m → 270, 4h56m → 270.
  */
 export function roundWorkMinutes(minutes) {
   const whole = Math.floor(Math.max(minutes, 0));
-  const hours = Math.floor(whole / 60);
-  const rem = whole - hours * 60;
-  if (rem <= 15) return hours * 60;
-  if (rem <= 35) return hours * 60 + 30;
-  return (hours + 1) * 60;
+  return Math.floor(whole / OVERTIME_BLOCK_MINUTES) * OVERTIME_BLOCK_MINUTES;
 }
 
 /** Overtime is counted in blocks of this many minutes, rounded down. */
@@ -148,8 +142,8 @@ export const LATE_GRACE_MINUTES = 10;
 
 /**
  * Minutes deducted for a late clock-in. Split the lateness into full hours
- * and the minutes past them: 0–10 → +0 (grace), 11–45 → +30, 46–59 → +60.
- * e.g. 10 → 0, 11 → 30, 45 → 30, 46 → 60, 70 → 60, 71 → 90, 106 → 120.
+ * and the minutes past them: 0–30 → no added deduction, 31–59 → +30.
+ * e.g. 10 → 0, 11 → 0, 30 → 0, 31 → 30, 59 → 30, 60 → 60, 91 → 90.
  * Early or on time → 0. Seconds are dropped first.
  */
 export function lateDeductionMinutes(lateMinutes) {
@@ -157,13 +151,12 @@ export function lateDeductionMinutes(lateMinutes) {
   if (late <= 0) return 0;
   const hours = Math.floor(late / 60);
   const rem = late - hours * 60;
-  if (rem <= LATE_GRACE_MINUTES) return hours * 60;
-  if (rem <= LATE_HALF_HOUR_UNTIL_MINUTES) return hours * 60 + 30;
-  return (hours + 1) * 60;
+  if (rem <= LATE_HALF_HOUR_UNTIL_MINUTES) return hours * 60;
+  return hours * 60 + 30;
 }
 
-/** Minutes past a full hour of lateness that still cost only half an hour (11–45). */
-export const LATE_HALF_HOUR_UNTIL_MINUTES = 45;
+/** Late minutes up to this point add no half-hour deduction within each hour. */
+export const LATE_HALF_HOUR_UNTIL_MINUTES = 30;
 
 /** After the first full block, an early block counts when this close to complete. */
 export const EARLY_OVERTIME_GRACE_MINUTES = 10;
@@ -358,9 +351,9 @@ export function scheduleDayOnDate(day, dateStr) {
  * - The schedule row used is the one for the clock-in date's weekday.
  * - Regular hours start at the scheduled clock-in. Time worked before it is
  *   overtime (see below), not regular time.
- * - Lateness is deducted by the minutes past each full hour late: 0–10 min
- *   grace, 11–45 min → 0.5 hr, 46–59 min → 1 hr (e.g. 8:40 → counts from
- *   8:30, 9:05 → from 9:00).
+ * - Lateness: 0–10 min has grace; 11–30 min counts from the actual punch;
+ *   31–59 min counts from 30 minutes after scheduled start. This pattern
+ *   repeats each hour (e.g. 8:20 → from 8:20, 8:31 → from 8:30, 9:31 → from 9:30).
  * - Break: only the part of the scheduled break the employee was clocked in
  *   for comes off, so where the break is matters, not just its length
  *   (e.g. break 2–3: 1:00–5:00 → 3 hrs, 8:00–1:00 → 5 hrs; a full day loses
@@ -373,9 +366,8 @@ export function scheduleDayOnDate(day, dateStr) {
  *   blocks. Under 30 minutes early earns nothing; after that a block also
  *   counts when within 10 minutes of complete (for an 8:00 start:
  *   7:46 → 0, 7:30 → 0.5, 7:11 → 0.5, 7:10 → 1, 7:07 → 1, 6:40 → 1.5).
- * - Regular time is rounded to half-hour steps by the minutes past the last
- *   full hour (0–15 down, 16–35 → .5, 36–59 up), so every day's total is a
- *   multiple of 0.5. Rest days are rounded the same way.
+ * - Regular time is rounded down to completed half-hour steps, so every day's
+ *   total is a multiple of 0.5. Rest days are rounded the same way.
  * - Rest day or unusable schedule row: everything is regular, no break.
  *
  * All math is in minutes from midnight of the clock-in date, so night
@@ -434,10 +426,12 @@ export function computeLogHours({ clockInDate, clockInTime, clockOutDate, clockO
     ? Object.fromEntries(Object.entries(baseShift).map(([key, value]) => [key, value == null ? value : value + offset]))
     : baseShift;
 
-  // Clock-in: early time isn't counted. Lateness is deducted by the minutes
-  // past each full hour late: 0–10 grace, 11–45 → 0.5 hr, 46–59 → 1 hr
-  // (e.g. 8:10 → from 8:00, 8:40 → from 8:30, 8:50 → from 9:00, 9:05 → from 9:00).
-  const countedInMin = shift.start + lateDeductionMinutes(inMin - shift.start);
+  // Up to 30 minutes late, count from the actual punch; from 31 minutes,
+  // apply a 30-minute deduction for each partial hour beyond that threshold.
+  const lateDeduction = lateDeductionMinutes(inMin - shift.start);
+  const countedInMin = lateDeduction === 0
+    ? Math.max(inMin, shift.start)
+    : shift.start + lateDeduction;
 
   // Early clock-in counts as overtime, counted back from the scheduled start
   // in 30-minute blocks: nothing under 30 minutes, then a block also counts
