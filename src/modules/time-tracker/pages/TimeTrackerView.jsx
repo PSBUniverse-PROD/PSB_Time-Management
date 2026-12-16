@@ -2233,9 +2233,9 @@ function ScheduleModelModal({ model, onClose, onSave }) {
         repeating each hour. Only the part of the break you were clocked in for is deducted
         (e.g. break 2–3: 1:00–5:00 counts 3 hr,
         8:00–1:00 counts 5 hr; leave both break times empty for no break). Work after Clock
-        Out counts as overtime in 30-minute blocks. Clocking in early also counts as overtime in
-        30-minute blocks counted back from Clock In: nothing under 30 min early, then each further
-        block counts once you are within 10 min of it (e.g. for 8:00 — 7:30 is 0.5 hr, 7:10 is 1 hr).
+        Out counts as overtime in completed 30-minute blocks. Clocking in early also counts as
+        overtime in completed 30-minute blocks counted back from Clock In (e.g. for 8:00 — 7:30 is
+        0.5 hr, 7:00 is 1 hr; remaining minutes are not counted).
         For night shifts, a time earlier than the one before it counts as the next day (e.g. Clock
         In 22:00, Clock Out 07:00). Daily hours are rounded down to completed half-hour
         increments (e.g. 4 hours 56 minutes counts as 4.5 hours).

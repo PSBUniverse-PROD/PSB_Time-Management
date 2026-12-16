@@ -158,24 +158,17 @@ export function lateDeductionMinutes(lateMinutes) {
 /** Late minutes up to this point add no half-hour deduction within each hour. */
 export const LATE_HALF_HOUR_UNTIL_MINUTES = 30;
 
-/** After the first full block, an early block counts when this close to complete. */
-export const EARLY_OVERTIME_GRACE_MINUTES = 10;
-
 /**
  * Overtime minutes earned by clocking in early, counted backwards from the
  * scheduled clock-in in OVERTIME_BLOCK_MINUTES blocks.
- * - Less than one full block early earns nothing.
- * - From the first full block on, a block also counts when the employee is
- *   within EARLY_OVERTIME_GRACE_MINUTES of completing it.
- * e.g. 14 → 0, 29 → 0, 30 → 30, 35 → 30, 49 → 30, 50 → 60, 53 → 60, 68 → 60,
- * 79 → 60, 80 → 90.
+ * Only completed blocks count: e.g. 14 → 0, 29 → 0, 30 → 30, 49 → 30,
+ * 50 → 30, 59 → 30, 60 → 60.
  * Seconds on the clock-in are dropped first (7:10:30 counts as 7:10), which
  * is why the earliness is rounded up to the whole minute.
  */
 export function earlyOvertimeMinutes(earlyMinutes) {
   const early = Math.ceil(earlyMinutes);
-  if (early < OVERTIME_BLOCK_MINUTES) return 0;
-  return Math.floor((early + EARLY_OVERTIME_GRACE_MINUTES) / OVERTIME_BLOCK_MINUTES) * OVERTIME_BLOCK_MINUTES;
+  return Math.floor(early / OVERTIME_BLOCK_MINUTES) * OVERTIME_BLOCK_MINUTES;
 }
 
 /** ISO weekdays, matching time_s_schedulemodelday.day_of_week (1 = Monday). */
@@ -362,10 +355,9 @@ export function scheduleDayOnDate(day, dateStr) {
  *   Late: time after the scheduled clock-out in 30-minute blocks
  *   (OVERTIME_BLOCK_MINUTES), rounded down (e.g. 1h46m → 1.5); leftover
  *   minutes aren't counted.
- *   Early: time before the scheduled clock-in, counted back in 30-minute
- *   blocks. Under 30 minutes early earns nothing; after that a block also
- *   counts when within 10 minutes of complete (for an 8:00 start:
- *   7:46 → 0, 7:30 → 0.5, 7:11 → 0.5, 7:10 → 1, 7:07 → 1, 6:40 → 1.5).
+ *   Early: time before scheduled clock-in counts only in completed 30-minute
+ *   blocks (for an 8:00 start: 7:31 → 0, 7:30 → 0.5, 7:11 → 0.5, 7:00 → 1,
+ *   6:30 → 1.5).
  * - Regular time is rounded down to completed half-hour steps, so every day's
  *   total is a multiple of 0.5. Rest days are rounded the same way.
  * - Rest day or unusable schedule row: everything is regular, no break.
@@ -433,10 +425,7 @@ export function computeLogHours({ clockInDate, clockInTime, clockOutDate, clockO
     ? Math.max(inMin, shift.start)
     : shift.start + lateDeduction;
 
-  // Early clock-in counts as overtime, counted back from the scheduled start
-  // in 30-minute blocks: nothing under 30 minutes, then a block also counts
-  // when within 10 minutes of complete
-  // (e.g. for 8:00: 7:46 → 0, 7:25 → 0.5, 7:07 → 1).
+  // Early clock-in counts as overtime in completed 30-minute blocks only.
   // Only time actually worked before the shift counts, so a session that ends
   // before the scheduled start is capped at its clock-out.
   const rawEarlyMin = Math.max(Math.min(outMin, shift.start) - inMin, 0);
